@@ -42,6 +42,10 @@ final class FileRepository: FileRepositoryProtocol, @unchecked Sendable {
         }
     }
 
+    func deleteFiles(at paths: [String]) async throws {
+        try await sftpSession.deleteFiles(at: paths)
+    }
+
     func rename(from sourcePath: String, to destinationPath: String) async throws {
         try await sftpSession.rename(from: sourcePath, to: destinationPath)
     }

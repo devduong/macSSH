@@ -369,17 +369,154 @@ actor FTPSession: SFTPSessionProtocol {
         logInfo("Deleted FTP file: \(normalized)", category: .sftp)
     }
 
+    func deleteFiles(at paths: [String]) async throws {
+        guard isConnected else { throw AppError.notConnected }
+        var seen = Set<String>()
+        var uniquePaths: [String] = []
+        uniquePaths.reserveCapacity(paths.count)
+        for path in paths {
+            let normalized = resolveNormalizedPath(path)
+            guard normalized != "/" else { continue }
+            if seen.insert(normalized).inserted {
+                uniquePaths.append(normalized)
+            }
+        }
+        guard !uniquePaths.isEmpty else { return }
+
+        if uniquePaths.count == 1 {
+            let ftpPath = uniquePaths[0].hasPrefix("/") ? uniquePaths[0] : "/" + uniquePaths[0]
+            _ = try await runCurlQuoteCommands(["DELE \(ftpPath)"])
+            logInfo("Deleted FTP file: \(uniquePaths[0])", category: .sftp)
+            return
+        }
+
+        let batchSize = 30
+        var batches: [[String]] = []
+        for start in stride(from: 0, to: uniquePaths.count, by: batchSize) {
+            let end = min(start + batchSize, uniquePaths.count)
+            batches.append(Array(uniquePaths[start..<end]))
+        }
+
+        let maxConcurrency = min(max(1, preferredMaxStreams), 4)
+        if batches.count == 1 || maxConcurrency == 1 {
+            for batch in batches {
+                try Task.checkCancellation()
+                let commands = batch.map { path -> String in
+                    let ftpPath = path.hasPrefix("/") ? path : "/" + path
+                    return "*DELE \(ftpPath)"
+                }
+                _ = try await runCurlQuoteCommands(commands)
+            }
+        } else {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                var index = 0
+                let initial = min(maxConcurrency, batches.count)
+                while index < initial {
+                    let batch = batches[index]
+                    index += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let commands = batch.map { path -> String in
+                            let ftpPath = path.hasPrefix("/") ? path : "/" + path
+                            return "*DELE \(ftpPath)"
+                        }
+                        _ = try await self.runCurlQuoteCommands(commands)
+                    }
+                }
+                while try await group.next() != nil {
+                    if index < batches.count {
+                        let batch = batches[index]
+                        index += 1
+                        group.addTask {
+                            try Task.checkCancellation()
+                            let commands = batch.map { path -> String in
+                                let ftpPath = path.hasPrefix("/") ? path : "/" + path
+                                return "*DELE \(ftpPath)"
+                            }
+                            _ = try await self.runCurlQuoteCommands(commands)
+                        }
+                    }
+                }
+            }
+        }
+
+        logInfo("Batch deleted \(uniquePaths.count) FTP file(s)", category: .sftp)
+    }
+
     func deleteDirectory(at path: String) async throws {
         guard isConnected else { throw AppError.notConnected }
         let normalized = resolveNormalizedPath(path)
+        guard normalized != "/" else {
+            throw AppError.sftpOperationFailed("Cannot delete root directory.")
+        }
 
-        // Recursively delete contents first
-        if let children = try? await fetchDirectoryListing(at: normalized) {
-            for child in children {
-                if child.isDirectory {
-                    try await deleteDirectory(at: child.path)
-                } else {
-                    try await deleteFile(at: child.path)
+        // Collect all nested files and subdirectories in parallel (BFS, up to 4 concurrent LIST calls)
+        var allFiles: [String] = []
+        var childDirs: [String] = []
+        var visitedDirs: Set<String> = [normalized]
+        var frontier: [String] = [normalized]
+        let maxListConcurrency = 4
+
+        while !frontier.isEmpty {
+            try Task.checkCancellation()
+            var nextFrontier: [String] = []
+
+            for start in stride(from: 0, to: frontier.count, by: maxListConcurrency) {
+                let end = min(start + maxListConcurrency, frontier.count)
+                let slice = Array(frontier[start..<end])
+                let listings = try await withThrowingTaskGroup(of: [RemoteFile].self) { group in
+                    for dirPath in slice {
+                        group.addTask {
+                            (try? await self.fetchDirectoryListing(at: dirPath)) ?? []
+                        }
+                    }
+                    var collected: [RemoteFile] = []
+                    for try await items in group {
+                        collected.append(contentsOf: items)
+                    }
+                    return collected
+                }
+
+                for child in listings {
+                    let childPath = resolveNormalizedPath(child.path)
+                    if child.isDirectory {
+                        if visitedDirs.insert(childPath).inserted {
+                            childDirs.append(childPath)
+                            nextFrontier.append(childPath)
+                        }
+                    } else {
+                        allFiles.append(childPath)
+                    }
+                }
+            }
+
+            frontier = nextFrontier
+        }
+
+        // 1. Delete all nested files in batched curl -I sessions
+        if !allFiles.isEmpty {
+            try await deleteFiles(at: allFiles)
+        }
+
+        // 2. Delete subdirectories bottom-up (deepest first) in batched curl -I sessions
+        if !childDirs.isEmpty {
+            var dirsByDepth: [Int: [String]] = [:]
+            for dir in childDirs {
+                let depth = dir.split(separator: "/").count
+                dirsByDepth[depth, default: []].append(dir)
+            }
+            let sortedDepths = dirsByDepth.keys.sorted(by: >)
+            let batchSize = 30
+            for depth in sortedDepths {
+                let dirs = (dirsByDepth[depth] ?? []).sorted()
+                for start in stride(from: 0, to: dirs.count, by: batchSize) {
+                    try Task.checkCancellation()
+                    let end = min(start + batchSize, dirs.count)
+                    let commands = dirs[start..<end].map { dir -> String in
+                        let ftpDir = dir.hasPrefix("/") ? dir : "/" + dir
+                        return "*RMD \(ftpDir)"
+                    }
+                    _ = try? await runCurlQuoteCommands(commands)
                 }
             }
         }
@@ -815,7 +952,8 @@ actor FTPSession: SFTPSessionProtocol {
         let rootURL = buildFTPURL(for: "/", isDirectory: true)
         var args = [
             "--silent", "--show-error", "--fail",
-            "--connect-timeout", "15"
+            "--connect-timeout", "15",
+            "-I"
         ]
         for cmd in commands {
             args.append("-Q")

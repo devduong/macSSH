@@ -746,6 +746,7 @@ final class FileBrowserViewModel {
     }
 
     func deleteFiles(_ filesToDeleteList: [RemoteFile]) async {
+        guard !filesToDeleteList.isEmpty else { return }
         let deletedIds = Set(filesToDeleteList.map(\.id))
         // Optimistic dynamic removal immediately without reloading entire view:
         self.files.removeAll { deletedIds.contains($0.id) }
@@ -753,17 +754,26 @@ final class FileBrowserViewModel {
         self.isShowingDeleteConfirmation = false
         self.filesToDelete = []
 
-        for file in filesToDeleteList {
-            do {
-                try await fileRepository.delete(at: file.path, isDirectory: file.isDirectory)
-                addLog("Deleted \(file.isDirectory ? "directory" : "file"): \(file.name)", level: .warning)
-            } catch {
-                logError("Failed to delete \(file.name): \(error)", category: .sftp)
-                addLog("Failed to delete '\(file.name)': \(error.localizedDescription)", level: .error)
-                self.error = AppError.from(error)
-                await loadFiles(silent: true)
-                return
+        let regularFiles = filesToDeleteList.filter { !$0.isDirectory }
+        let directories = filesToDeleteList.filter { $0.isDirectory }
+
+        do {
+            if !regularFiles.isEmpty {
+                try await fileRepository.deleteFiles(at: regularFiles.map(\.path))
+                for file in regularFiles {
+                    addLog("Deleted file: \(file.name)", level: .warning)
+                }
             }
+            for dir in directories {
+                try await fileRepository.delete(at: dir.path, isDirectory: true)
+                addLog("Deleted directory: \(dir.name)", level: .warning)
+            }
+        } catch {
+            logError("Failed to delete items: \(error)", category: .sftp)
+            addLog("Failed to delete items: \(error.localizedDescription)", level: .error)
+            self.error = AppError.from(error)
+            await loadFiles(silent: true)
+            return
         }
 
         AnalyticsService.trackFileOperation(.delete, protocol: .init(from: connection.connectionType), count: filesToDeleteList.count)

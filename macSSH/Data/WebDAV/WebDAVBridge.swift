@@ -187,12 +187,18 @@ actor WebDAVBridge {
     private var inFlightDownloads: [String: Task<CachedReadFile, Error>] = [:]
     private let readGate = WebDAVReadGate(maxConcurrent: 3)
 
+    private var pendingDeletedPaths: Set<String> = []
+    private var pendingFileDeleteQueue: [String] = []
+    private var deleteFlushTask: Task<Void, Never>?
+
     private var locks: [String: WebDAVLock] = [:]
     private var virtualEntries: [String: VirtualEntry] = [:]
     private var virtualTotalBytes: Int = 0
 
     private static let dirCacheTTL: TimeInterval = 15.0
     private static let readCacheTTL: TimeInterval = 60.0
+    private static let deleteBatchSize: Int = 30
+    private static let deleteCoalesceNanoseconds: UInt64 = 45_000_000
     private static let maxReadCacheBytes: Int64 = 256 * 1024 * 1024
     private static let maxOpportunisticCacheFileSize: Int64 = 8 * 1024 * 1024
     private static let maxSmallRangeBufferBytes: Int64 = 2 * 1024 * 1024
@@ -292,13 +298,28 @@ actor WebDAVBridge {
     }
 
     func replaceSession(_ newSession: SFTPSessionProtocol) {
+        deleteFlushTask?.cancel()
+        deleteFlushTask = nil
+        pendingDeletedPaths.removeAll()
+        pendingFileDeleteQueue.removeAll()
         session = newSession
         dirCache.removeAll()
         inFlightListings.removeAll()
     }
 
-    func cleanup() {
+    func cleanup() async {
+        deleteFlushTask?.cancel()
+        deleteFlushTask = nil
+        if !pendingFileDeleteQueue.isEmpty {
+            await flushPendingDeletes()
+        }
+        pendingDeletedPaths.removeAll()
+        pendingFileDeleteQueue.removeAll()
+
         for (_, task) in inFlightDownloads {
+            task.cancel()
+        }
+        for (_, task) in inFlightListings {
             task.cancel()
         }
         inFlightDownloads.removeAll()
@@ -382,6 +403,11 @@ actor WebDAVBridge {
 
         let bodyStr = String(data: request.bodyData(), encoding: .utf8) ?? ""
         let includeQuota = bodyStr.contains("quota") || remotePath == "/"
+
+        // 0. Reject /.Trashes so macOS Finder skips Trash staging and deletes directly
+        if Self.isTrashPath(remotePath) {
+            return .text(404, "Not Found")
+        }
 
         // 1. Virtual Apple metadata path
         if Self.isAppleMetadataPath(remotePath) {
@@ -565,6 +591,10 @@ actor WebDAVBridge {
         remotePath: String,
         isHead: Bool
     ) async throws -> WebDAVHTTPResponse {
+        if Self.isTrashPath(remotePath) {
+            return .text(404, "Not Found")
+        }
+
         // 1. Virtual metadata files
         if Self.isAppleMetadataPath(remotePath) {
             guard let entry = virtualEntries[remotePath], !entry.isDirectory else {
@@ -839,12 +869,20 @@ actor WebDAVBridge {
             return .text(405, "Cannot PUT to root")
         }
 
+        if Self.isTrashPath(remotePath) {
+            return .text(403, "Forbidden")
+        }
+
         // Handle virtual Apple metadata files locally without touching remote server
         if Self.isAppleMetadataPath(remotePath) {
             let existed = virtualEntries[remotePath] != nil
             let data = request.bodyData(maxBytes: Self.maxVirtualEntryBytes)
             storeVirtualFile(at: remotePath, data: data)
             return WebDAVHTTPResponse(statusCode: existed ? 204 : 201, headers: [("Content-Length", "0")])
+        }
+
+        if pendingDeletedPaths.contains(remotePath) {
+            await flushPendingDeletes()
         }
 
         let existed = (try? await lookupRemoteFile(at: remotePath)) != nil
@@ -874,10 +912,10 @@ actor WebDAVBridge {
 
         try await session.uploadFile(from: uploadURL, to: remotePath, progress: nil)
 
-        // Immediately invalidate caches for this file & parent directory
-        invalidateCaches(for: remotePath)
+        // Update directory cache in-place & drop any stale read cache for this file
         let uploadedSize = (try? FileManager.default.attributesOfItem(atPath: uploadURL.path)[.size] as? Int64) ?? 0
         let now = Date()
+        upsertCachedEntry(at: remotePath, isDirectory: false, size: uploadedSize, modifiedAt: now)
         let etag = Self.makeETag(size: uploadedSize, modifiedAt: now)
 
         return WebDAVHTTPResponse(
@@ -892,6 +930,10 @@ actor WebDAVBridge {
     // MARK: - MKCOL
 
     private func handleMkcol(_ request: WebDAVHTTPRequest, remotePath: String) async throws -> WebDAVHTTPResponse {
+        if Self.isTrashPath(remotePath) {
+            return .text(403, "Forbidden")
+        }
+
         if case .data(let data) = request.body, !data.isEmpty {
             return .text(415, "Unsupported Media Type")
         }
@@ -912,6 +954,10 @@ actor WebDAVBridge {
             return WebDAVHTTPResponse(statusCode: 201, headers: [("Content-Length", "0")])
         }
 
+        if pendingDeletedPaths.contains(remotePath) {
+            await flushPendingDeletes()
+        }
+
         if (try? await lookupRemoteFile(at: remotePath)) != nil {
             return .text(405, "Method Not Allowed")
         }
@@ -924,7 +970,7 @@ actor WebDAVBridge {
         }
 
         try await session.createDirectory(at: remotePath)
-        invalidateCaches(for: remotePath)
+        upsertCachedEntry(at: remotePath, isDirectory: true, size: 0, modifiedAt: Date())
         return WebDAVHTTPResponse(statusCode: 201, headers: [("Content-Length", "0")])
     }
 
@@ -933,6 +979,10 @@ actor WebDAVBridge {
     private func handleDelete(remotePath: String) async throws -> WebDAVHTTPResponse {
         guard remotePath != "/" else {
             return .text(403, "Cannot delete root")
+        }
+
+        if Self.isTrashPath(remotePath) {
+            return .text(404, "Not Found")
         }
 
         if Self.isAppleMetadataPath(remotePath) {
@@ -957,12 +1007,13 @@ actor WebDAVBridge {
         }
 
         if target.isDirectory {
+            cancelPendingFileDeletes(under: remotePath)
             try await session.deleteDirectory(at: remotePath)
+            removeCachedEntry(at: remotePath, isDirectory: true)
         } else {
-            try await session.deleteFile(at: remotePath)
+            await enqueueFastFileDelete(at: remotePath)
         }
 
-        invalidateCaches(for: remotePath, recursivePrefix: target.isDirectory)
         return WebDAVHTTPResponse(statusCode: 204, headers: [("Content-Length", "0")])
     }
 
@@ -1013,6 +1064,9 @@ actor WebDAVBridge {
             guard let srcEntry = virtualEntries[sourcePath], !srcEntry.isDirectory else {
                 return .text(404, "Not Found")
             }
+            if pendingDeletedPaths.contains(destPath) {
+                await flushPendingDeletes()
+            }
             let destExisted = (try? await lookupRemoteFile(at: destPath)) != nil
             if destExisted && !overwrite {
                 return .text(412, "Precondition Failed")
@@ -1027,7 +1081,7 @@ actor WebDAVBridge {
                     virtualTotalBytes = max(0, virtualTotalBytes - removed.data.count)
                 }
             }
-            invalidateCaches(for: destPath)
+            upsertCachedEntry(at: destPath, isDirectory: false, size: Int64(srcEntry.data.count), modifiedAt: Date())
             return WebDAVHTTPResponse(statusCode: destExisted ? 204 : 201, headers: [("Content-Length", "0")])
         }
 
@@ -1036,24 +1090,45 @@ actor WebDAVBridge {
             guard let srcInfo = try await lookupRemoteFile(at: sourcePath) else {
                 return .text(404, "Not Found")
             }
+
+            // Never download remote files when Finder moves items into /.Trashes — delete directly
+            if Self.isTrashPath(destPath) {
+                if isMove {
+                    if srcInfo.isDirectory {
+                        cancelPendingFileDeletes(under: sourcePath)
+                        try await session.deleteDirectory(at: sourcePath)
+                        removeCachedEntry(at: sourcePath, isDirectory: true)
+                    } else {
+                        await enqueueFastFileDelete(at: sourcePath)
+                    }
+                    return WebDAVHTTPResponse(statusCode: 204, headers: [("Content-Length", "0")])
+                }
+                return .text(403, "Trash is not supported on this volume")
+            }
+
             let destExisted = virtualEntries[destPath] != nil
             if destExisted && !overwrite {
                 return .text(412, "Precondition Failed")
             }
             if !srcInfo.isDirectory {
-                let cached = try await fetchCachedFile(at: sourcePath, info: srcInfo)
-                let data = (try? Data(contentsOf: cached.localURL)) ?? Data()
-                storeVirtualFile(at: destPath, data: data)
+                if srcInfo.size <= Int64(Self.maxVirtualEntryBytes) {
+                    let cached = try await fetchCachedFile(at: sourcePath, info: srcInfo)
+                    let data = (try? Data(contentsOf: cached.localURL)) ?? Data()
+                    storeVirtualFile(at: destPath, data: data)
+                } else {
+                    storeVirtualFile(at: destPath, data: Data())
+                }
             } else {
                 storeVirtualFile(at: destPath, data: Data(), isDirectory: true)
             }
             if isMove {
                 if srcInfo.isDirectory {
+                    cancelPendingFileDeletes(under: sourcePath)
                     try await session.deleteDirectory(at: sourcePath)
+                    removeCachedEntry(at: sourcePath, isDirectory: true)
                 } else {
-                    try await session.deleteFile(at: sourcePath)
+                    await enqueueFastFileDelete(at: sourcePath)
                 }
-                invalidateCaches(for: sourcePath, recursivePrefix: srcInfo.isDirectory)
             }
             return WebDAVHTTPResponse(statusCode: destExisted ? 204 : 201, headers: [("Content-Length", "0")])
         }
@@ -1070,6 +1145,10 @@ actor WebDAVBridge {
             }
         }
 
+        if pendingDeletedPaths.contains(destPath) {
+            await flushPendingDeletes()
+        }
+
         let existingDest = try? await lookupRemoteFile(at: destPath)
         if existingDest != nil && !overwrite {
             return .text(412, "Precondition Failed")
@@ -1078,23 +1157,26 @@ actor WebDAVBridge {
         if let existingDest {
             // FTP RNTO fails on many servers if target already exists; remove first when Overwrite=T
             if existingDest.isDirectory {
+                cancelPendingFileDeletes(under: destPath)
                 try await session.deleteDirectory(at: destPath)
+                removeCachedEntry(at: destPath, isDirectory: true)
             } else {
                 try await session.deleteFile(at: destPath)
+                removeCachedEntry(at: destPath, isDirectory: false)
             }
         }
 
         if isMove {
             try await session.rename(from: sourcePath, to: destPath)
-            invalidateCaches(for: sourcePath, recursivePrefix: srcInfo.isDirectory)
-            invalidateCaches(for: destPath, recursivePrefix: srcInfo.isDirectory)
+            removeCachedEntry(at: sourcePath, isDirectory: srcInfo.isDirectory)
+            upsertCachedEntry(at: destPath, isDirectory: srcInfo.isDirectory, size: srcInfo.size, modifiedAt: srcInfo.modificationDate ?? Date())
         } else {
             if srcInfo.isDirectory {
                 try await session.copyDirectory(from: sourcePath, to: destPath)
             } else {
                 try await session.copyFile(from: sourcePath, to: destPath)
             }
-            invalidateCaches(for: destPath, recursivePrefix: srcInfo.isDirectory)
+            upsertCachedEntry(at: destPath, isDirectory: srcInfo.isDirectory, size: srcInfo.size, modifiedAt: srcInfo.modificationDate ?? Date())
         }
 
         return WebDAVHTTPResponse(
@@ -1106,6 +1188,9 @@ actor WebDAVBridge {
     // MARK: - LOCK & UNLOCK (WebDAV Class 2)
 
     private func handleLock(_ request: WebDAVHTTPRequest, remotePath: String) -> WebDAVHTTPResponse {
+        if Self.isTrashPath(remotePath) {
+            return .text(403, "Forbidden")
+        }
         let bodyStr = String(data: request.bodyData(), encoding: .utf8) ?? ""
         let isShared = bodyStr.contains("shared")
         let scopeTag = isShared ? "<D:shared/>" : "<D:exclusive/>"
@@ -1161,16 +1246,25 @@ actor WebDAVBridge {
         return WebDAVHTTPResponse(statusCode: 204, headers: [("Content-Length", "0")])
     }
 
-    // MARK: - Remote Lookup, Directory Cache & Read Cache
+    // MARK: - Remote Lookup, Directory Cache, Fast Delete Queue & Read Cache
+
+    private func filterPendingDeleted(_ files: [RemoteFile], in parentPath: String) -> [RemoteFile] {
+        guard !pendingDeletedPaths.isEmpty else { return files }
+        return files.filter { file in
+            let normalizedChild = parentPath == "/" ? "/\(file.name)" : "\(parentPath)/\(file.name)"
+            return !pendingDeletedPaths.contains(normalizedChild) && !pendingDeletedPaths.contains(file.path)
+        }
+    }
 
     private func listDirectory(at path: String) async throws -> [RemoteFile] {
         let now = Date()
         if let cached = dirCache[path], now.timeIntervalSince(cached.fetchedAt) <= Self.dirCacheTTL {
-            return cached.files
+            return filterPendingDeleted(cached.files, in: path)
         }
 
         if let existingTask = inFlightListings[path] {
-            return try await existingTask.value
+            let files = try await existingTask.value
+            return filterPendingDeleted(files, in: path)
         }
 
         let task = Task<[RemoteFile], Error> {
@@ -1181,8 +1275,9 @@ actor WebDAVBridge {
         do {
             let files = try await task.value
             inFlightListings.removeValue(forKey: path)
-            dirCache[path] = CachedDirectoryEntry(fetchedAt: Date(), files: files)
-            return files
+            let visible = filterPendingDeleted(files, in: path)
+            dirCache[path] = CachedDirectoryEntry(fetchedAt: Date(), files: visible)
+            return visible
         } catch {
             inFlightListings.removeValue(forKey: path)
             throw error
@@ -1199,6 +1294,10 @@ actor WebDAVBridge {
                 permissions: "drwxr-xr-x",
                 modificationDate: mountStartDate
             )
+        }
+
+        if pendingDeletedPaths.contains(path) {
+            return nil
         }
 
         let parent = path.parentPath
@@ -1328,12 +1427,22 @@ actor WebDAVBridge {
         }
     }
 
-    private func invalidateCaches(for path: String, recursivePrefix: Bool = false) {
+    private func removeCachedEntry(at path: String, isDirectory: Bool) {
         let parent = path.parentPath
-        dirCache.removeValue(forKey: parent)
-        dirCache.removeValue(forKey: path)
+        let name = (path as NSString).lastPathComponent
 
-        if recursivePrefix {
+        if let parentEntry = dirCache[parent] {
+            let filtered = parentEntry.files.filter { $0.name != name }
+            dirCache[parent] = CachedDirectoryEntry(fetchedAt: Date(), files: filtered)
+        }
+
+        let shadowPath = parent == "/" ? "/._\(name)" : "\(parent)/._\(name)"
+        if let removedShadow = virtualEntries.removeValue(forKey: shadowPath) {
+            virtualTotalBytes = max(0, virtualTotalBytes - removedShadow.data.count)
+        }
+
+        if isDirectory {
+            dirCache.removeValue(forKey: path)
             let prefix = path == "/" ? "/" : path + "/"
             for key in dirCache.keys where key.hasPrefix(prefix) {
                 dirCache.removeValue(forKey: key)
@@ -1345,6 +1454,92 @@ actor WebDAVBridge {
             }
         } else if let removed = readCache.removeValue(forKey: path) {
             try? FileManager.default.removeItem(at: removed.localURL)
+        }
+    }
+
+    private func upsertCachedEntry(at path: String, isDirectory: Bool, size: Int64, modifiedAt: Date) {
+        let parent = path.parentPath
+        let name = (path as NSString).lastPathComponent
+        guard !name.isEmpty else { return }
+
+        if let parentEntry = dirCache[parent] {
+            let newEntry = RemoteFile(
+                name: name,
+                path: path,
+                isDirectory: isDirectory,
+                size: isDirectory ? 0 : size,
+                permissions: isDirectory ? "drwxr-xr-x" : "-rw-r--r--",
+                modificationDate: modifiedAt
+            )
+            var updated = parentEntry.files.filter { $0.name != name }
+            updated.append(newEntry)
+            dirCache[parent] = CachedDirectoryEntry(fetchedAt: Date(), files: updated)
+        }
+
+        if isDirectory {
+            if dirCache[path] == nil {
+                dirCache[path] = CachedDirectoryEntry(fetchedAt: Date(), files: [])
+            }
+        } else if let removed = readCache.removeValue(forKey: path) {
+            try? FileManager.default.removeItem(at: removed.localURL)
+        }
+    }
+
+    private func enqueueFastFileDelete(at remotePath: String) async {
+        removeCachedEntry(at: remotePath, isDirectory: false)
+        if pendingDeletedPaths.insert(remotePath).inserted {
+            pendingFileDeleteQueue.append(remotePath)
+        }
+
+        if pendingFileDeleteQueue.count >= Self.deleteBatchSize {
+            deleteFlushTask?.cancel()
+            deleteFlushTask = nil
+            await flushPendingDeletes()
+        } else {
+            scheduleDeleteFlush()
+        }
+    }
+
+    private func cancelPendingFileDeletes(under directoryPath: String) {
+        let prefix = directoryPath == "/" ? "/" : directoryPath + "/"
+        pendingFileDeleteQueue.removeAll { $0 == directoryPath || $0.hasPrefix(prefix) }
+        pendingDeletedPaths = pendingDeletedPaths.filter { $0 != directoryPath && !$0.hasPrefix(prefix) }
+    }
+
+    private func scheduleDeleteFlush() {
+        guard deleteFlushTask == nil else { return }
+        let delay = Self.deleteCoalesceNanoseconds
+        deleteFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self else { return }
+            await self.clearDeleteFlushTaskAndFlush()
+        }
+    }
+
+    private func clearDeleteFlushTaskAndFlush() async {
+        deleteFlushTask = nil
+        await flushPendingDeletes()
+    }
+
+    private func flushPendingDeletes() async {
+        deleteFlushTask?.cancel()
+        deleteFlushTask = nil
+
+        while !pendingFileDeleteQueue.isEmpty {
+            let batch = Array(pendingFileDeleteQueue.prefix(Self.deleteBatchSize))
+            pendingFileDeleteQueue.removeFirst(batch.count)
+            let batchSet = Set(batch)
+
+            do {
+                try await session.deleteFiles(at: batch)
+                pendingDeletedPaths.subtract(batchSet)
+            } catch {
+                pendingDeletedPaths.subtract(batchSet)
+                for path in batch {
+                    dirCache.removeValue(forKey: path.parentPath)
+                }
+                logWarning("[WebDAVBridge] Batch delete failed for \(batch.count) file(s): \(error.localizedDescription)", category: .sftp)
+            }
         }
     }
 
@@ -1434,6 +1629,15 @@ actor WebDAVBridge {
             }
         }
         return stack.isEmpty ? "/" : "/" + stack.joined(separator: "/")
+    }
+
+    nonisolated private static func isTrashPath(_ path: String) -> Bool {
+        for comp in path.split(separator: "/", omittingEmptySubsequences: true) {
+            if comp == ".Trashes" {
+                return true
+            }
+        }
+        return false
     }
 
     nonisolated private static func isAppleMetadataPath(_ path: String) -> Bool {

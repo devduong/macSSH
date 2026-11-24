@@ -26,6 +26,9 @@ protocol FileRepositoryProtocol: Sendable {
     /// Deletes a file or directory
     func delete(at path: String, isDirectory: Bool) async throws
 
+    /// Deletes multiple regular files efficiently
+    func deleteFiles(at paths: [String]) async throws
+
     /// Renames a file or directory
     func rename(from sourcePath: String, to destinationPath: String) async throws
 
@@ -65,6 +68,13 @@ protocol FileRepositoryProtocol: Sendable {
 
 extension FileRepositoryProtocol {
     func setPreferredMaxStreams(_ count: Int) async {}
+
+    func deleteFiles(at paths: [String]) async throws {
+        for path in paths {
+            try Task.checkCancellation()
+            try await delete(at: path, isDirectory: false)
+        }
+    }
 
     func createDirectories(at paths: [String]) async throws {
         for path in paths {

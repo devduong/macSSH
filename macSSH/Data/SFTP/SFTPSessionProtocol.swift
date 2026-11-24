@@ -59,6 +59,9 @@ protocol SFTPSessionProtocol: Sendable {
     /// Delete a file
     func deleteFile(at path: String) async throws
 
+    /// Delete multiple files (optimized batch operation when supported)
+    func deleteFiles(at paths: [String]) async throws
+
     /// Delete a directory (recursively)
     func deleteDirectory(at path: String) async throws
 
@@ -119,6 +122,13 @@ protocol SFTPSessionProtocol: Sendable {
 // MARK: - Default Implementations
 extension SFTPSessionProtocol {
     func setPreferredMaxStreams(_ count: Int) async {}
+
+    func deleteFiles(at paths: [String]) async throws {
+        for path in paths {
+            try Task.checkCancellation()
+            try await deleteFile(at: path)
+        }
+    }
 
     func createDirectories(at paths: [String]) async throws {
         for path in paths {
