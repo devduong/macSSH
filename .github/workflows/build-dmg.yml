@@ -44,7 +44,7 @@ jobs:
     name: Build & Package Universal DMG
     # Safeguard: only run on the public repository to avoid consuming private macOS CI/CD quota
     if: github.event.repository.private == false
-    runs-on: macos-15
+    runs-on: macos-26
 
     outputs:
       app_name: ${{ steps.meta.outputs.app_name }}
@@ -58,18 +58,23 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - name: Select Xcode 16
+      - name: Select Xcode 26
         run: |
           set -euo pipefail
-          XCODE_APP=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$XCODE_APP" ] && [ -d "$XCODE_APP/Contents/Developer" ]; then
+          if [ -d "/Applications/Xcode_26.5.app/Contents/Developer" ]; then
+            XCODE_APP="/Applications/Xcode_26.5.app"
+          else
+            XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "${XCODE_APP:-}" ] && [ -d "$XCODE_APP/Contents/Developer" ]; then
             sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           fi
           xcodebuild -version
+          xcrun swift --version
           xcrun --show-sdk-path --sdk macosx
 
       - name: Load metadata from .env and validate
@@ -127,12 +132,12 @@ jobs:
           echo "Packaging ${APP_NAME} v${APP_VERSION} (Build ${BUILD_NUMBER}) [${ARCH_LABEL}] (${INPUT_CHANNEL}) @ ${SHORT_SHA}"
 
       - name: Cache SwiftPM dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: build/SourcePackages
-          key: spm-${{ runner.os }}-${{ hashFiles('macSSH.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          key: spm-${{ runner.os }}-xcode26-${{ hashFiles('macSSH.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
           restore-keys: |
-            spm-${{ runner.os }}-
+            spm-${{ runner.os }}-xcode26-
 
       - name: Build Universal Release App
         run: |
@@ -148,6 +153,7 @@ jobs:
             -clonedSourcePackagesDirPath "${BUILD_DIR}/SourcePackages" \
             ONLY_ACTIVE_ARCH=NO \
             ARCHS="arm64 x86_64" \
+            MACOSX_DEPLOYMENT_TARGET=15.0 \
             MARKETING_VERSION="${APP_VERSION}" \
             CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
             MACSSH_VERSION="${APP_VERSION}" \
@@ -236,7 +242,7 @@ jobs:
           echo "Created ${DMG_FILE} ($(du -h "${DMG_FILE}" | cut -f1)), SHA-256: ${SHA256}"
 
       - name: Upload DMG workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.meta.outputs.artifact_name }}
           path: ${{ env.DMG_FILE }}
