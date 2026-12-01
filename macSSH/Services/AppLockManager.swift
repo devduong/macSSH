@@ -322,11 +322,13 @@ final class AppLockManager {
         localEventMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]
         ) { [weak self] event in
-            guard let self else { return event }
-            let now = CFAbsoluteTimeGetCurrent()
-            if now - self.lastActivityRecordTime >= 5.0 {
-                self.lastActivityRecordTime = now
-                self.recordActivity()
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastActivityRecordTime >= 5.0 {
+                    self.lastActivityRecordTime = now
+                    self.recordActivity()
+                }
             }
             return event
         }
