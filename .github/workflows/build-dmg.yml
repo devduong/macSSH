@@ -4,11 +4,12 @@ on:
   workflow_call:
     inputs:
       channel:
-        description: "Release channel label (e.g. alpha or release)"
-        required: true
+        description: "Release channel label (e.g. release)"
+        required: false
         type: string
+        default: "release"
       expected_tag:
-        description: "Optional version tag (e.g. 0.3.0) to validate against APP_VERSION in .env"
+        description: "Optional version tag (e.g. 0.4.1) to validate against APP_VERSION in .env"
         required: false
         type: string
         default: ""
