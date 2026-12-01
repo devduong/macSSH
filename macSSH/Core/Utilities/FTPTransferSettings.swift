@@ -24,14 +24,19 @@ public final class FTPTransferSettings: ObservableObject {
 
     private static let storageKey = "ftpMaxConcurrentStreams"
 
+    private var isInitialized = false
+
     @Published public var maxConcurrentStreams: Int {
         didSet {
+            guard isInitialized else { return }
             let clampedValue = Self.clamped(maxConcurrentStreams)
             if maxConcurrentStreams != clampedValue {
                 maxConcurrentStreams = clampedValue
                 return
             }
             UserDefaults.standard.set(clampedValue, forKey: Self.storageKey)
+            UserDefaults.standard.synchronize()
+            ConfigurationService.shared.syncSettingsToCurrentFileIfNeeded(ftpMaxStreams: clampedValue)
         }
     }
 
@@ -42,6 +47,7 @@ public final class FTPTransferSettings: ObservableObject {
         } else {
             self.maxConcurrentStreams = FTPTransferConstants.defaultMaxStreams
         }
+        self.isInitialized = true
     }
 
     public nonisolated static func clamped(_ value: Int) -> Int {

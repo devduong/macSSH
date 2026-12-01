@@ -66,6 +66,7 @@ final class ConfigurationService: ObservableObject {
     @Published var isProcessing: Bool = false
     @Published var hasUnsavedChanges: Bool = false
 
+    private var isRestoringSettings: Bool = false
     private let connectionRepository: ConnectionRepositoryProtocol
     private let folderRepository: FolderRepositoryProtocol
 
@@ -87,19 +88,49 @@ final class ConfigurationService: ObservableObject {
 
     // MARK: - Export / Build Data
 
+    func currentSettingsData(appLock: AppLockManager? = nil, ftpMaxStreams: Int? = nil) -> AppSettingsData {
+        let lockManager = appLock ?? AppLockManager.shared
+        let streams = ftpMaxStreams ?? FTPTransferSettings.shared.maxConcurrentStreams
+        return AppSettingsData(
+            biometricLockEnabled: lockManager.isBiometricLockEnabled,
+            lockOnAppResume: lockManager.lockOnAppResume,
+            lockBeforeConnection: lockManager.lockBeforeConnection,
+            lockAfterInactivity: lockManager.lockAfterInactivity,
+            inactivityTimeoutSeconds: lockManager.inactivityTimeout.rawValue,
+            ftpMaxConcurrentStreams: streams
+        )
+    }
+
+    /// Persists current Security & FTP preferences immediately into the active configuration file
+    /// without changing unsaved connection/folder state.
+    func syncSettingsToCurrentFileIfNeeded(appLock: AppLockManager? = nil, ftpMaxStreams: Int? = nil) {
+        guard !isRestoringSettings,
+              let url = currentFileURL,
+              FileManager.default.fileExists(atPath: url.path) else {
+            return
+        }
+
+        do {
+            let existingData = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            var config = try decoder.decode(AppConfigurationData.self, from: existingData)
+            config.settings = currentSettingsData(appLock: appLock, ftpMaxStreams: ftpMaxStreams)
+
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let updatedData = try encoder.encode(config)
+            try updatedData.write(to: url, options: .atomic)
+        } catch {
+            logWarning("Failed to sync settings to configuration file '\(url.lastPathComponent)': \(error.localizedDescription)", category: .database)
+        }
+    }
+
     func buildConfigurationData() async throws -> AppConfigurationData {
         let connections = try await connectionRepository.fetchAll()
         let folders = try await folderRepository.fetchAll()
-
-        let appLock = AppLockManager.shared
-        let settings = AppSettingsData(
-            biometricLockEnabled: appLock.isBiometricLockEnabled,
-            lockOnAppResume: appLock.lockOnAppResume,
-            lockBeforeConnection: appLock.lockBeforeConnection,
-            lockAfterInactivity: appLock.lockAfterInactivity,
-            inactivityTimeoutSeconds: appLock.inactivityTimeout.rawValue,
-            ftpMaxConcurrentStreams: FTPTransferSettings.shared.maxConcurrentStreams
-        )
+        let settings = currentSettingsData()
 
         // Encrypt credentials with hardware-bound AES-256-GCM
         var credentials: [UUID: EncryptedCredentialItem] = [:]
@@ -252,7 +283,7 @@ final class ConfigurationService: ObservableObject {
         return true
     }
 
-    func importFromJSON(fileURL: URL, replaceExisting: Bool) async throws {
+    func importFromJSON(fileURL: URL, replaceExisting: Bool, applyAppSettings: Bool = true) async throws {
         isProcessing = true
         defer { isProcessing = false }
 
@@ -303,22 +334,12 @@ final class ConfigurationService: ObservableObject {
             }
         }
 
-        // Apply settings if present
-        if let settings = config.settings {
-            let appLock = AppLockManager.shared
-            if let lockOnResume = settings.lockOnAppResume {
-                appLock.lockOnAppResume = lockOnResume
-            }
-            if let lockBeforeConn = settings.lockBeforeConnection {
-                appLock.lockBeforeConnection = lockBeforeConn
-            }
-            if let lockInactivity = settings.lockAfterInactivity {
-                appLock.lockAfterInactivity = lockInactivity
-            }
-            if let timeoutSeconds = settings.inactivityTimeoutSeconds,
-               let timeout = InactivityTimeout(rawValue: timeoutSeconds) {
-                appLock.inactivityTimeout = timeout
-            }
+        // Apply settings if present and requested
+        if applyAppSettings, let settings = config.settings {
+            isRestoringSettings = true
+            defer { isRestoringSettings = false }
+
+            AppLockManager.shared.applyImportedSettings(settings)
             if let ftpStreams = settings.ftpMaxConcurrentStreams {
                 FTPTransferSettings.shared.maxConcurrentStreams = FTPTransferSettings.clamped(ftpStreams)
             }
@@ -431,9 +452,10 @@ final class ConfigurationService: ObservableObject {
     func autoLoadLastFileIfNeeded() async {
         guard let url = currentFileURL else { return }
         do {
-            try await importFromJSON(fileURL: url, replaceExisting: true)
+            try await importFromJSON(fileURL: url, replaceExisting: true, applyAppSettings: false)
             currentFileURL = url   // importFromJSON doesn't change currentFileURL, keep it
             hasUnsavedChanges = false
+            syncSettingsToCurrentFileIfNeeded()
             logInfo("Auto-loaded configuration from \(url.lastPathComponent)", category: .database)
         } catch {
             logError("Failed to auto-load configuration from \(url.path): \(error)", category: .database)

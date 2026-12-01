@@ -7,6 +7,7 @@
 
 import Foundation
 import SwiftUI
+import AppKit
 
 enum InactivityTimeout: Int, CaseIterable, Sendable, Identifiable {
     case oneMinute = 60
@@ -43,6 +44,7 @@ final class AppLockManager {
 
     private(set) var isBiometricLockEnabled: Bool = false {
         didSet {
+            guard isInitialized else { return }
             UserDefaults.standard.set(isBiometricLockEnabled, forKey: Keys.biometricLockEnabled)
             if !isBiometricLockEnabled {
                 isLocked = false
@@ -51,40 +53,57 @@ final class AppLockManager {
             } else {
                 resetInactivityTimer()
             }
+            persistSettingsToConfiguration()
         }
     }
 
     var lockOnAppResume: Bool = false {
-        didSet { UserDefaults.standard.set(lockOnAppResume, forKey: Keys.lockOnAppResume) }
+        didSet {
+            guard isInitialized else { return }
+            UserDefaults.standard.set(lockOnAppResume, forKey: Keys.lockOnAppResume)
+            persistSettingsToConfiguration()
+        }
     }
 
     var lockBeforeConnection: Bool = false {
-        didSet { UserDefaults.standard.set(lockBeforeConnection, forKey: Keys.lockBeforeConnection) }
+        didSet {
+            guard isInitialized else { return }
+            UserDefaults.standard.set(lockBeforeConnection, forKey: Keys.lockBeforeConnection)
+            persistSettingsToConfiguration()
+        }
     }
 
     var lockAfterInactivity: Bool = false {
         didSet {
+            guard isInitialized else { return }
             UserDefaults.standard.set(lockAfterInactivity, forKey: Keys.lockAfterInactivity)
             if lockAfterInactivity {
                 resetInactivityTimer()
             } else {
                 cancelInactivityTimer()
             }
+            persistSettingsToConfiguration()
         }
     }
 
     var inactivityTimeout: InactivityTimeout = .fiveMinutes {
         didSet {
+            guard isInitialized else { return }
             UserDefaults.standard.set(inactivityTimeout.rawValue, forKey: Keys.inactivityTimeout)
             resetInactivityTimer()
+            persistSettingsToConfiguration()
         }
     }
 
     // MARK: - Dependencies
 
     private let biometricService: BiometricAuthServiceProtocol
+    @ObservationIgnored private var isInitialized = false
+    @ObservationIgnored private var isApplyingImportedSettings = false
     @ObservationIgnored private var backgroundObserver: Any?
     @ObservationIgnored private var activityObserver: Any?
+    @ObservationIgnored private var localEventMonitor: Any?
+    @ObservationIgnored private var lastActivityRecordTime: CFAbsoluteTime = 0
     @ObservationIgnored private var inactivityTimer: Timer?
 
     // MARK: - Constants
@@ -102,7 +121,7 @@ final class AppLockManager {
     private init(biometricService: BiometricAuthServiceProtocol = BiometricAuthService.shared) {
         self.biometricService = biometricService
 
-        // Load persisted preferences (didSet not called during init)
+        // Load persisted preferences without firing didSet side effects during singleton init
         self.isBiometricLockEnabled = UserDefaults.standard.bool(forKey: Keys.biometricLockEnabled)
         self.lockOnAppResume = UserDefaults.standard.bool(forKey: Keys.lockOnAppResume)
         self.lockBeforeConnection = UserDefaults.standard.bool(forKey: Keys.lockBeforeConnection)
@@ -110,6 +129,7 @@ final class AppLockManager {
         let rawTimeout = UserDefaults.standard.integer(forKey: Keys.inactivityTimeout)
         self.inactivityTimeout = InactivityTimeout(rawValue: rawTimeout) ?? .fiveMinutes
 
+        self.isInitialized = true
         setupObservers()
     }
 
@@ -175,7 +195,40 @@ final class AppLockManager {
         resetInactivityTimer()
     }
 
+    /// Applies security settings imported explicitly from an external configuration file
+    func applyImportedSettings(_ settings: AppSettingsData) {
+        isApplyingImportedSettings = true
+        defer { isApplyingImportedSettings = false }
+
+        if let bioEnabled = settings.biometricLockEnabled,
+           bioEnabled,
+           biometricService.isBiometricAvailable(),
+           !isBiometricLockEnabled {
+            isBiometricLockEnabled = true
+        }
+        if let lockOnResume = settings.lockOnAppResume {
+            lockOnAppResume = lockOnResume
+        }
+        if let lockBeforeConn = settings.lockBeforeConnection {
+            lockBeforeConnection = lockBeforeConn
+        }
+        if let lockInactivity = settings.lockAfterInactivity {
+            lockAfterInactivity = lockInactivity
+        }
+        if let timeoutSeconds = settings.inactivityTimeoutSeconds,
+           let timeout = InactivityTimeout(rawValue: timeoutSeconds) {
+            inactivityTimeout = timeout
+        }
+        UserDefaults.standard.synchronize()
+    }
+
     // MARK: - Private Methods
+
+    private func persistSettingsToConfiguration() {
+        UserDefaults.standard.synchronize()
+        guard !isApplyingImportedSettings else { return }
+        ConfigurationService.shared.syncSettingsToCurrentFileIfNeeded(appLock: self)
+    }
 
     @discardableResult
     private func performAuthentication(reason: String) async -> Bool {
@@ -240,29 +293,42 @@ final class AppLockManager {
     // MARK: - Observers
 
     private func setupObservers() {
-        // Lock when app goes to background (if enabled)
+        // Lock when app goes to background (if enabled; skip while Touch ID sheet is presenting)
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.lockOnAppResume {
+                if self.isBiometricLockEnabled, self.lockOnAppResume, !self.isAuthenticating {
                     self.lock(reason: "app went to background")
                 }
             }
         }
 
-        // Reset inactivity timer on user interaction
+        // Reset inactivity timer on app activation
         activityObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 self?.recordActivity()
             }
+        }
+
+        // Reset inactivity timer on local mouse/keyboard interaction (throttled to every 5s)
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]
+        ) { [weak self] event in
+            guard let self else { return event }
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - self.lastActivityRecordTime >= 5.0 {
+                self.lastActivityRecordTime = now
+                self.recordActivity()
+            }
+            return event
         }
     }
 }

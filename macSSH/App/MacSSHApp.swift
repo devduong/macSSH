@@ -164,6 +164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func performTerminationCleanup() async {
         logInfo("Application terminating, unmounting Finder volumes and closing all active SSH connections and SOCKS tunnels...", category: .app)
+        ConfigurationService.shared.syncSettingsToCurrentFileIfNeeded()
+        UserDefaults.standard.synchronize()
         TerminalLauncherService.cleanupOldScripts()
         await FinderMountManager.shared.unmountAll()
         await ConnectionSessionManager.shared.disconnectAll()
@@ -171,6 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ConfigurationService.shared.syncSettingsToCurrentFileIfNeeded()
+        UserDefaults.standard.synchronize()
         FinderMountManager.emergencyUnmountAllSync()
         NativeProcessRegistry.shared.terminateAll()
     }

@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AppKit
 
 struct AppLockView: View {
     @State private var appLockManager = AppLockManager.shared
@@ -54,8 +55,13 @@ struct AppLockView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.ultraThinMaterial)
         .task {
-            // Auto-prompt Touch ID on appear
-            if !appLockManager.isAuthenticating {
+            // Auto-prompt Touch ID only when macSSH is active so switching away doesn't steal focus
+            if NSApp.isActive && !appLockManager.isAuthenticating {
+                appLockManager.unlock()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if appLockManager.isLocked && !appLockManager.isAuthenticating {
                 appLockManager.unlock()
             }
         }
